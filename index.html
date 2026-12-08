@@ -358,6 +358,7 @@
   const roomLabel = document.getElementById('roomLabel');
   const btnShareLink = document.getElementById('btnShareLink');
   const btnRoomChange = document.getElementById('btnRoomChange');
+  const roomPill = document.getElementById('roomPill');
   const canvas = document.getElementById('arena');
   const ctx = canvas.getContext('2d');
   const aliveCountEl = document.getElementById('aliveCount');
@@ -523,7 +524,7 @@
     window.location.href = nextUrl.toString();
   }
   btnRoomChange.addEventListener('click', askRoomChange);
-  roomLabel.addEventListener('click', askRoomChange);
+  roomPill.addEventListener('click', askRoomChange);
 
   // 초대 링크 복사 — 모바일·인앱 브라우저 폴백 포함
   function flashShare(text) {
