@@ -67,6 +67,7 @@
     background: var(--surface); border: 1px solid var(--line);
     border-radius: 999px; padding: 5px 11px; font-size: 12px; font-weight: 700;
     display: inline-flex; align-items: center; gap: 5px;
+    cursor: pointer; user-select: none;
   }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: #9ca3af; }
   .dot.on { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
@@ -74,6 +75,10 @@
     border: none; border-radius: 999px; padding: 6px 12px;
     background: var(--ink); color: var(--bg);
     font-size: 12px; font-weight: 700; cursor: pointer;
+  }
+  .btn-room {
+    background: var(--surface); color: var(--ink);
+    border: 1px solid var(--line);
   }
 
   /* Layout */
@@ -232,10 +237,11 @@
     <p class="subtitle">GPS 근처 식당 추가 · 밴 · 응원 · 야유 실시간 배틀</p>
   </div>
   <div class="room-bar">
-    <div class="room-pill">
+    <div class="room-pill" id="roomPill" title="방 코드 변경">
       <span class="dot" id="netDot"></span>
       <span id="roomLabel">방 연결 중...</span>
     </div>
+    <button class="btn-copy btn-room" id="btnRoomChange">🔀 방 변경</button>
     <button class="btn-copy" id="btnShareLink">🔗 초대 링크 복사</button>
   </div>
 </header>
@@ -304,7 +310,7 @@
 (() => {
   // Room Setup (?room=XXXX)
   const url = new URL(window.location.href);
-  let roomId = url.searchParams.get('room');
+  let roomId = (url.searchParams.get('room') || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 24);
   if (!roomId) {
     roomId = String(Math.floor(1000 + Math.random() * 9000));
     url.searchParams.set('room', roomId);
@@ -351,6 +357,7 @@
   const netDot = document.getElementById('netDot');
   const roomLabel = document.getElementById('roomLabel');
   const btnShareLink = document.getElementById('btnShareLink');
+  const btnRoomChange = document.getElementById('btnRoomChange');
   const canvas = document.getElementById('arena');
   const ctx = canvas.getContext('2d');
   const aliveCountEl = document.getElementById('aliveCount');
@@ -376,15 +383,61 @@
 
   // Realtime MQTT Sync
   let mqttClient = null;
+  let online = false;
+  let connectAt = 0;
   const topic = `pickle/menu-brawl/v1/${roomId}`;
+
+  // 접속 인원(presence): 5초마다 ping, 최근 12초 안에 신호가 온 팀원만 '접속 중'으로 센다
+  const PRESENCE_WINDOW = 12000;
+  const PING_INTERVAL = 5000;
+  const STATE_GRACE = 1500;
+  const peers = new Map();       // clientId -> 마지막 신호 시각
+  let stateReady = false;        // 이 방 상태를 넘겨받았거나(기존 방 확인) 우리가 기준이 된 상태
+  let stateRev = 0;              // 방 상태 버전(마지막 변경 시각) — 낡은 상태가 방을 덮어쓰지 않게
+  let stateTimer = null;
+  let pingTimer = null;
+  let shareTimer = null;
 
   function publish(payload) {
     if (!mqttClient || !mqttClient.connected) return;
     mqttClient.publish(topic, JSON.stringify({ ...payload, sender: clientId, ts: Date.now() }));
   }
 
+  function publishState() {
+    stateRev = Date.now();
+    publish({ type: 'sync_state', rev: stateRev, restaurants, history });
+  }
+
+  function prunePeers() {
+    const now = Date.now();
+    for (const [id, ts] of peers) if (now - ts > PRESENCE_WINDOW) peers.delete(id);
+  }
+  function touchPeer(id) { if (id && id !== clientId) peers.set(id, Date.now()); }
+  function updateRoomLabel() {
+    if (!online) { roomLabel.textContent = `방 #${roomId} 재연결 중`; return; }
+    prunePeers();
+    roomLabel.textContent = `방 #${roomId} 실시간 · ${peers.size + 1}명`;
+  }
+
+  // 새로 들어온 팀원은 기존 방 상태를 받을 때까지 기다리고, 아무도 없을 때만 우리 상태를 기준으로 삼는다
+  function armStateTimer() {
+    if (stateReady || !online) return;
+    if (stateTimer) clearTimeout(stateTimer);
+    const now = Date.now();
+    const deadline = Math.min(now + STATE_GRACE, connectAt + 9000);
+    stateTimer = setTimeout(() => {
+      stateTimer = null;
+      if (stateReady) return;
+      stateReady = true;
+      stateRev = Date.now();
+    }, Math.max(200, deadline - now));
+  }
+
   function connectSync() {
-    if (typeof mqtt === 'undefined') return;
+    if (typeof mqtt === 'undefined') {
+      roomLabel.textContent = `방 #${roomId} (오프라인)`;
+      return;
+    }
     try {
       mqttClient = mqtt.connect('wss://broker.emqx.io:8084/mqtt', {
         clientId: 'mb_' + clientId,
@@ -392,12 +445,22 @@
         reconnectPeriod: 4000
       });
       mqttClient.on('connect', () => {
+        online = true;
+        connectAt = Date.now();
         netDot.classList.add('on');
-        roomLabel.textContent = `방 #${roomId} 실시간`;
         mqttClient.subscribe(topic);
         publish({ type: 'hello' });
+        if (pingTimer) clearInterval(pingTimer);
+        pingTimer = setInterval(() => {
+          publish({ type: 'ping' });
+          updateRoomLabel();
+        }, PING_INTERVAL);
+        armStateTimer();
+        updateRoomLabel();
       });
       mqttClient.on('offline', () => {
+        online = false;
+        peers.clear();
         netDot.classList.remove('on');
         roomLabel.textContent = `방 #${roomId} 재연결 중`;
       });
@@ -405,31 +468,108 @@
         try {
           const data = JSON.parse(msg.toString());
           if (data.sender === clientId) return;
-          if (data.type === 'hello') {
-            publish({ type: 'sync_state', restaurants, history });
-          } else if (data.type === 'sync_state' && Array.isArray(data.restaurants)) {
-            restaurants = data.restaurants;
-            if (Array.isArray(data.history)) history = data.history;
-            saveList(); saveHistory(); renderRoster(); renderHistory();
-          } else if (data.type === 'start_battle' && Array.isArray(data.fighters)) {
-            launchBattleFromData(data.fighters);
-          } else if (data.type === 'intervene') {
-            applyIntervene(data.id, data.act);
+          if (data.type === 'hello' || data.type === 'ping' || data.type === 'pong' || data.type === 'sync_state') {
+            touchPeer(data.sender);
+            updateRoomLabel();
+          }
+          if (!stateReady && data.type !== 'sync_state') armStateTimer();
+          switch (data.type) {
+            case 'hello':
+              publish({ type: 'pong' });
+              if (stateReady) publish({ type: 'sync_state', rev: stateRev, restaurants, history });
+              break;
+            case 'leave':
+              peers.delete(data.sender);
+              updateRoomLabel();
+              break;
+            case 'sync_state': {
+              if (!Array.isArray(data.restaurants)) break;
+              const incomingRev = typeof data.rev === 'number' ? data.rev : Date.now();
+              if (stateRev > incomingRev) break; // 더 새로운 우리 상태를 낡은 상태로 덮지 않음
+              stateReady = true;
+              stateRev = incomingRev;
+              if (stateTimer) { clearTimeout(stateTimer); stateTimer = null; }
+              restaurants = data.restaurants;
+              if (Array.isArray(data.history)) history = data.history;
+              saveList(); saveHistory(); renderRoster(); renderHistory();
+              break;
+            }
+            case 'start_battle':
+              if (Array.isArray(data.fighters)) launchBattleFromData(data.fighters);
+              break;
+            case 'intervene':
+              applyIntervene(data.id, data.act);
+              break;
           }
         } catch (_) {}
       });
     } catch (_) {}
   }
 
+  window.addEventListener('pagehide', () => { publish({ type: 'leave' }); });
+
+  // 방 변경 — 팀 고정 방 코드(team, lunch, 1234 등)로 이동
+  function askRoomChange() {
+    const input = window.prompt('이동할 방 코드를 입력하세요.\n(영문·숫자·하이픈, 예: team, lunch, 1234)', roomId);
+    if (input === null) return;
+    const next = input.trim();
+    if (!next || next === roomId) return;
+    if (!/^[A-Za-z0-9-]{1,24}$/.test(next)) {
+      window.alert('방 코드는 영문·숫자·하이픈(-) 1~24자로만 쓸 수 있어요.');
+      return;
+    }
+    const nextUrl = new URL(window.location.href);
+    nextUrl.searchParams.set('room', next);
+    window.location.href = nextUrl.toString();
+  }
+  btnRoomChange.addEventListener('click', askRoomChange);
+  roomLabel.addEventListener('click', askRoomChange);
+
+  // 초대 링크 복사 — 모바일·인앱 브라우저 폴백 포함
+  function flashShare(text) {
+    btnShareLink.textContent = text;
+    if (shareTimer) clearTimeout(shareTimer);
+    shareTimer = setTimeout(() => { btnShareLink.textContent = '🔗 초대 링크 복사'; }, 1800);
+  }
+  function legacyCopy(text) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '0';
+      ta.style.left = '0';
+      ta.style.width = '1px';
+      ta.style.height = '1px';
+      ta.style.opacity = '0';
+      ta.style.padding = '0';
+      ta.style.border = 'none';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  }
+  async function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try { await navigator.clipboard.writeText(text); return true; } catch (_) {}
+    }
+    return legacyCopy(text);
+  }
+
   btnShareLink.addEventListener('click', async () => {
     const shareUrl = window.location.href;
-    try {
-      await navigator.clipboard.writeText(shareUrl);
-      btnShareLink.textContent = '✅ 링크 복사됨!';
-      setTimeout(() => btnShareLink.textContent = '🔗 초대 링크 복사', 1800);
-    } catch (_) {
-      btnShareLink.textContent = shareUrl.slice(-12);
+    if (await copyText(shareUrl)) {
+      flashShare('✅ 링크 복사됨!');
+      return;
     }
+    const manual = window.prompt('아래 링크를 복사해 팀원에게 보내세요:', shareUrl);
+    if (manual !== null) flashShare('📋 링크 확인');
   });
 
   // GPS Nearby Restaurants (Overpass API)
@@ -497,7 +637,7 @@
         if (added > 0) {
           saveList();
           renderRoster();
-          publish({ type: 'sync_state', restaurants, history });
+          publishState();
           gpsStatus.textContent = `✅ 근처 식당 ${added}곳을 출전 명단에 추가했어요!`;
         } else {
           gpsStatus.textContent = '근처에 새로 추가할 식당 데이터가 없거나 이미 명단에 있어요.';
@@ -808,7 +948,7 @@
     else if (act === 'ban') item.banned = !item.banned;
     else if (act === 'del') restaurants = restaurants.filter(r => r.id !== btn.dataset.id);
     saveList(); renderRoster();
-    publish({ type: 'sync_state', restaurants, history });
+    publishState();
   });
 
   liveTargets.addEventListener('click', (e) => {
@@ -829,7 +969,7 @@
     });
     newName.value = '';
     saveList(); renderRoster();
-    publish({ type: 'sync_state', restaurants, history });
+    publishState();
   });
 
   newName.addEventListener('keydown', (e) => { if (e.key === 'Enter') btnAdd.click(); });
@@ -840,7 +980,7 @@
   btnResetVotes.addEventListener('click', () => {
     restaurants.forEach(r => { r.cheer = 0; r.boo = 0; r.banned = false; });
     saveList(); renderRoster();
-    publish({ type: 'sync_state', restaurants, history });
+    publishState();
   });
 
   document.querySelectorAll('.tab').forEach(tab => {
